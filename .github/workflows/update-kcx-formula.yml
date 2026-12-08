@@ -5,15 +5,65 @@ on:
     - cron: "17 * * * *"
   workflow_dispatch:
 
-permissions:
-  contents: write
+permissions: {}
 
 concurrency:
   group: update-kcx-formula
   cancel-in-progress: false
 
 jobs:
+  resolve-release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      latest_tag: ${{ steps.release.outputs.latest_tag }}
+      needs_update: ${{ steps.release.outputs.needs_update }}
+    steps:
+      - name: Check out tap without persisting credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve latest stable kcx release
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          status="$(curl --silent --show-error --max-time 30 \
+            -H 'Accept: application/vnd.github+json' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            --dump-header "$tmp/headers" --output "$tmp/body" --write-out '%{http_code}' \
+            https://api.github.com/repos/yutayamate/kcx/releases/latest)"
+          if [[ "$status" != 200 ]]; then
+            echo "kcx release API returned HTTP $status" >&2
+            grep -iE '^(x-ratelimit-(limit|remaining|reset|resource)|retry-after):' "$tmp/headers" >&2 || true
+            exit 1
+          fi
+          latest_tag="$(jq -er '.tag_name' "$tmp/body")"
+          if [[ ! "$latest_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Unexpected kcx release tag format" >&2
+            exit 1
+          fi
+          printf 'latest_tag=%s\n' "$latest_tag" >> "$GITHUB_OUTPUT"
+          current_tag="$(sed -nE 's/^[[:space:]]*tag:[[:space:]]*"([^"]+)".*/\1/p' Formula/kcx.rb)"
+          if [[ "$latest_tag" == "$current_tag" ]]; then
+            echo "Formula is already at $latest_tag"
+            echo 'needs_update=false' >> "$GITHUB_OUTPUT"
+          else
+            echo "Latest stable kcx release is $latest_tag"
+            echo 'needs_update=true' >> "$GITHUB_OUTPUT"
+          fi
+
   update:
+    needs: resolve-release
+    if: github.ref == 'refs/heads/main' && needs.resolve-release.outputs.needs_update == 'true'
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - name: Check out tap
@@ -21,16 +71,10 @@ jobs:
 
       - name: Update formula to latest stable release
         shell: bash
+        env:
+          latest_tag: ${{ needs.resolve-release.outputs.latest_tag }}
         run: |
           set -euo pipefail
-
-          latest_tag="$(curl --fail --silent --show-error \
-            -H 'Accept: application/vnd.github+json' \
-            https://api.github.com/repos/yutayamate/kcx/releases/latest | jq -er '.tag_name')"
-          if [[ ! "$latest_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Unexpected kcx release tag: $latest_tag" >&2
-            exit 1
-          fi
 
           formula=Formula/kcx.rb
           current_tag="$(sed -nE 's/^[[:space:]]*tag:[[:space:]]*"([^"]+)".*/\1/p' "$formula")"
