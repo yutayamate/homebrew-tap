@@ -1,0 +1,28 @@
+name: Verify kcx release API authentication
+on:
+  push:
+    branches: [verify/kcx-release-github-token-20261208]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get latest public release with the automatic workflow token
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test -n "$GH_TOKEN"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          status="$(curl --silent --show-error --max-time 30 \
+            -H 'Accept: application/vnd.github+json' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            --dump-header "$tmp/headers" --output "$tmp/body" --write-out '%{http_code}' \
+            https://api.github.com/repos/yutayamate/kcx/releases/latest)"
+          printf 'HTTP %s\n' "$status"
+          grep -iE '^(x-ratelimit-(limit|remaining|reset|resource)|retry-after):' "$tmp/headers" || true
+          [[ "$status" == 200 ]]
+          jq -er '.tag_name' "$tmp/body"
